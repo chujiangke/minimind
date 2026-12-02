@@ -274,12 +274,27 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             if repetition_penalty != 1.0:
                 for i in range(input_ids.shape[0]):
                     seen = torch.unique(input_ids[i]); score = logits[i, seen]; logits[i, seen] = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
+            # Top-K 采样：只保留分数最高的 k 个候选词
+            # torch.topk(logits, top_k)[0][..., -1, None] 取出"第 k 大"的分数作为阈值，低于它的 logits 全部置 -inf
+            # （softmax 后概率为 0，不可能被抽中）
             if do_sample and top_k > 0:
                 logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float('inf')
+            # Top-P（核采样）：只从"累积概率达到 top_p 所需的最小 token 集合"（概率核）中采样，核外全部屏蔽
             if do_sample and top_p < 1.0:
+                # ① 按分数从大到小排序；sorted_indices 记录排序后每个元素在原始 logits 中的位置
                 sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                # ② softmax 得到概率后做累积和，累积概率已超过 top_p 的位置标记为 True
+                #    例：sorted 概率 [0.5, 0.3, 0.15, 0.05]，top_p=0.8 → cumsum [0.5, 0.8, 0.95, 1.0] → mask [F, F, T, T]
                 mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                # ③ mask 去尾、左侧补 False（整体右移一位）：让"恰好使累积概率达到 top_p 的那个 token"也保留在核内
+                #    上例 mask 右移后变为 [F, F, F, T]，即保留前 3 个、只屏蔽第 4 个
+                #    再用 scatter 按 sorted_indices 把 mask 从"排序后的顺序"映射回"原始顺序"，被标记的位置置 -inf
                 logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
+            # 采样下一个 token（二选一）：
+            # 随机采样模式：softmax 把前面经过温度/重复惩罚/top_k/top_p 层层筛选后的 logits 转成概率分布（核外已为 -inf，概率为 0），
+            #   torch.multinomial 按概率随机抽取 1 个 token——分数越高越可能被选中，但并非必然，以此带来生成的多样性与创造力；
+            # 贪心模式（do_sample=False）：argmax 直接取概率最大的 token，每次输出确定、可复现，但没有多样性
+            # 输出形状 (bsz, 1)，keepdim=True 保持二维，便于下一步 cat 拼接进序列
             next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(logits, dim=-1, keepdim=True)
             if eos_token_id is not None: next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), eos_token_id), next_token)
             input_ids = torch.cat([input_ids, next_token], dim=-1)
