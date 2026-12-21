@@ -5,3 +5,5 @@ out
 website/
 docs-minimind/
 .vscode/settings.json
+model/model_minimind.py
+trainer/train_ppo.py

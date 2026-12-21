@@ -176,27 +176,44 @@ def chat_api(client, messages, tools, args, stream=True):
 
 
 def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+    # ========== 工具调用完整流程（agent loop）==========
+    # 1) 工具 schema(TOOLS) 注入 prompt：在 generate() 内用 apply_chat_template(..., tools=tools) 完成
+    # 2) 用户问题 → 模型生成
+    # 3) 解析 <tool_call> 文本 → 函数名 + 参数（local: parse_tool_calls；api: chat_api 的结构化 tool_calls）
+    # 4) 按名字查 MOCK_RESULTS 表 → 本地执行 → 结果
+    # 5) 结果作为 role=tool 消息回灌 messages
+    # 6) while 循环再次调用模型，直到不再吐 tool_call
+    # 7) 输出最终回答
     messages = [{"role": "user", "content": prompt}]
     while True:
+        # 步骤 2：模型生成。local 后端的 generate() 内部先把 TOOLS schema 注入 prompt
         if args.backend == 'local':
             content = generate(model, tokenizer, messages, tools, args)
+            # 步骤 3：正则解析文本里的 <tool_call>...</tool_call> → [{name, arguments}, ...]
             tool_calls = parse_tool_calls(content)
         else:
+            # api 后端：chat_api 返回结构化 tool_calls；若没有则回退解析文本里的 <tool_call>
             content, tool_calls = chat_api(client, messages, tools, args, stream=bool(args.stream))
+        # 步骤 6 的退出条件：本轮没有工具调用 → 模型已给出最终回答，跳出循环
         if not tool_calls:
             break
+        # api 后端：把 API 返回的 tool_call 对象归一成 {id, name, arguments}；local 已是该格式故跳过
         tool_calls = [{
             "id": tc.id if hasattr(tc, 'id') else tc.get("id", ""),
             "name": tc.function.name if hasattr(tc, 'function') else tc["function"]["name"],
             "arguments": tc.function.arguments if hasattr(tc, 'function') else tc["function"]["arguments"]
         } for tc in tool_calls] if args.backend == 'api' else tool_calls
+        # 把模型本轮输出记入对话历史：local 只存文本；api 额外带 tool_calls 字段供接口校验
         messages.append({"role": "assistant", "content": content} if args.backend == 'local' else {"role": "assistant", "content": content, "tool_calls": [{"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"]}} for tc in tool_calls]})
+        # 步骤 4-5：逐个执行工具，并把结果作为 role=tool 消息回灌，供下一轮 while 的模型读取
         for tc in tool_calls:
             name = tc["name"]
             arguments = tc["arguments"]
             print(f'📞 [Tool Calling]: {name} | args={arguments}')
+            # 步骤 4：按名字查 MOCK_RESULTS 表 → 本地 mock 执行（非远程服务）
             result = execute_tool(tc if args.backend == 'local' else name, arguments)
             print(f'✅ [Tool Called]: {json.dumps(result, ensure_ascii=False)}')
+            # 步骤 5：结果回灌。api 后端需带 tool_call_id 与前面的调用对应
             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
 
 
